@@ -58,14 +58,12 @@ namespace UnityOpenFeature.Providers
         private float checkpointTimer = 0f;
         private const float CHECKPOINT_INTERVAL = 10f; // 10 seconds
 
+        // Telemetry is at-most-once: failed uploads are dropped, never retried.
         private const float TelemetryFlushIntervalSeconds = 30f;
-        private const float MaxTelemetryRetryDelaySeconds = 300f;
         private static readonly System.Random TelemetryRandom = new System.Random();
         private static readonly object TelemetryRandomLock = new object();
         private float telemetryFlushInterval = TelemetryFlushIntervalSeconds;
         private float telemetryFlushTimer;
-        private float telemetryRetryDelay;
-        private int consecutiveTelemetryFailures;
         private readonly SemaphoreSlim telemetryFlushSemaphore = new SemaphoreSlim(1, 1);
         internal Telemetry.Telemetry Telemetry { get; private set; }
 
@@ -88,6 +86,7 @@ namespace UnityOpenFeature.Providers
             if (!disableTelemetry)
             {
                 client.Telemetry = new Telemetry.Telemetry(Platform.Unity, SdkVersion);
+                client.Telemetry.OnFull = () => _ = client.UploadTelemetryAsync(client.Telemetry.TakeSnapshot());
                 lock (TelemetryRandomLock)
                 {
                     client.telemetryFlushInterval = TelemetryFlushIntervalSeconds
@@ -112,8 +111,7 @@ namespace UnityOpenFeature.Providers
             if (Telemetry != null)
             {
                 telemetryFlushTimer += Time.deltaTime;
-                telemetryRetryDelay = Mathf.Max(0f, telemetryRetryDelay - Time.deltaTime);
-                if (telemetryFlushTimer >= telemetryFlushInterval && telemetryRetryDelay <= 0f)
+                if (telemetryFlushTimer >= telemetryFlushInterval)
                 {
                     telemetryFlushTimer = 0f;
                     _ = FlushTelemetryAsync();
@@ -223,20 +221,11 @@ namespace UnityOpenFeature.Providers
                 try
                 {
                     Telemetry?.TrackResolveLatency((ulong)stopwatch.ElapsedMilliseconds, resolveStatus);
-                    FlushTelemetryIfNeeded();
                 }
                 catch (Exception ex)
                 {
                     Debug.Log($"Telemetry latency tracking error (best-effort): {ex.Message}");
                 }
-            }
-        }
-
-        internal void FlushTelemetryIfNeeded()
-        {
-            if (Telemetry?.IsFull == true && telemetryRetryDelay <= 0f)
-            {
-                _ = FlushTelemetryAsync();
             }
         }
 
@@ -265,12 +254,7 @@ namespace UnityOpenFeature.Providers
 
             try
             {
-                if (!force && telemetryRetryDelay > 0f)
-                {
-                    return;
-                }
-
-                await UploadTelemetryAsync();
+                await UploadTelemetryAsync(Telemetry.TakeSnapshot());
             }
             finally
             {
@@ -278,12 +262,10 @@ namespace UnityOpenFeature.Providers
             }
         }
 
-        private async Task UploadTelemetryAsync()
+        private async Task UploadTelemetryAsync(TelemetrySnapshot snapshot)
         {
-            TelemetrySnapshot snapshot = null;
             try
             {
-                snapshot = Telemetry.TakeSnapshot();
                 if (snapshot == null)
                 {
                     return;
@@ -315,21 +297,9 @@ namespace UnityOpenFeature.Providers
                         throw new InvalidOperationException(request.error);
                     }
                 }
-
-                consecutiveTelemetryFailures = 0;
-                telemetryRetryDelay = 0f;
             }
             catch (Exception ex)
             {
-                if (snapshot != null)
-                {
-                    Telemetry.Restore(snapshot);
-                }
-
-                consecutiveTelemetryFailures++;
-                telemetryRetryDelay = Mathf.Min(
-                    TelemetryFlushIntervalSeconds * Mathf.Pow(2, consecutiveTelemetryFailures - 1),
-                    MaxTelemetryRetryDelaySeconds);
                 Debug.Log($"Telemetry upload error (best-effort): {ex.Message}");
             }
         }
