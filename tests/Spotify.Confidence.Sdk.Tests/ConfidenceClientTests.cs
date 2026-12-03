@@ -13,6 +13,7 @@ using Polly.Extensions.Http;
 using Spotify.Confidence.Sdk.Exceptions;
 using Spotify.Confidence.Sdk.Models;
 using Spotify.Confidence.Sdk.Options;
+using Spotify.Confidence.Sdk.Telemetry;
 using Xunit;
 
 namespace Spotify.Confidence.Sdk.Tests;
@@ -65,6 +66,19 @@ public class ConfidenceClientTests
 
         resolveField?.SetValue(_client, resolveClient);
         trackingField?.SetValue(_client, trackingClient);
+        InjectHandler(_client, resolveOnly: false);
+    }
+
+    // The telemetry client has no retry policy, mirroring production.
+    private void InjectHandler(ConfidenceClient client, bool resolveOnly = true)
+    {
+        if (resolveOnly)
+        {
+            typeof(ConfidenceClient).GetField("_resolveClient", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+                .SetValue(client, new HttpClient(_mockHandler.Object, false) { BaseAddress = new Uri(_options.ResolveUrl) });
+        }
+        typeof(ConfidenceClient).GetField("_telemetryClient", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .SetValue(client, new HttpClient(_mockHandler.Object, false) { BaseAddress = new Uri(_options.ResolveUrl) });
     }
 
     [Fact]
@@ -566,14 +580,9 @@ public class ConfidenceClientTests
         Assert.False(result.Value); // Should return default value (false for bool)
     }
 
-    [Fact]
-    public async Task ResolveRequest_IncludesTelemetryHeader_WhenDataExists()
-    {
-        // Arrange: Make a first resolve call to generate telemetry data
-        string? capturedTelemetryHeader = null;
-        int callCount = 0;
 
-        var resolveResponse = new ResolveResponse
+    private static string ResolveJson() => JsonSerializer.Serialize(
+        new ResolveResponse
         {
             ResolvedFlags = new[]
             {
@@ -585,245 +594,108 @@ public class ConfidenceClientTests
                     Variant = "test-variant"
                 }
             }
-        };
+        },
+        new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower });
 
-        var options = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
-        var json = JsonSerializer.Serialize(resolveResponse, options);
-
+    private void SetupResponses(List<HttpRequestMessage> captured, List<string> bodies, HttpStatusCode telemetryStatus = HttpStatusCode.OK)
+    {
         _mockHandler
             .Protected()
             .Setup<Task<HttpResponseMessage>>(
                 "SendAsync",
                 ItExpr.IsAny<HttpRequestMessage>(),
                 ItExpr.IsAny<CancellationToken>())
-            .Callback<HttpRequestMessage, CancellationToken>((req, ct) =>
+            .Returns<HttpRequestMessage, CancellationToken>(async (req, ct) =>
             {
-                callCount++;
-                if (callCount == 2 && req.Headers.TryGetValues("X-CONFIDENCE-TELEMETRY", out var values))
+                lock (captured)
                 {
-                    capturedTelemetryHeader = values.FirstOrDefault();
+                    captured.Add(req);
                 }
-            })
-            .ReturnsAsync(() =>
-            {
-                var resp = new HttpResponseMessage(HttpStatusCode.OK);
-                resp.Content = new StringContent(json, Encoding.UTF8, "application/json");
-                return resp;
+                var body = req.Content == null ? string.Empty : await req.Content.ReadAsStringAsync();
+                lock (bodies)
+                {
+                    bodies.Add(body);
+                }
+                if (req.RequestUri!.AbsolutePath.EndsWith("telemetry:upload", StringComparison.Ordinal))
+                {
+                    return new HttpResponseMessage(telemetryStatus);
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(ResolveJson(), Encoding.UTF8, "application/json")
+                };
             });
-
-        // First call generates telemetry data
-        await _client.EvaluateBooleanFlagAsync("test-flag", false);
-
-        // Second call should include the telemetry header from the first call's data
-        await _client.EvaluateBooleanFlagAsync("test-flag", false);
-
-        // Assert
-        Assert.NotNull(capturedTelemetryHeader);
-        // Verify it's valid base64
-        var bytes = Convert.FromBase64String(capturedTelemetryHeader);
-        Assert.NotEmpty(bytes);
     }
 
     [Fact]
-    public async Task ResolveRequest_NoTelemetryHeader_OnFirstCall()
+    public async Task ResolveRequests_NeverCarryTelemetryHeader()
     {
-        // Arrange: First call should have no telemetry header since no data exists yet
-        string? capturedTelemetryHeader = "initial";
+        var captured = new List<HttpRequestMessage>();
+        SetupResponses(captured, new List<string>());
 
-        var resolveResponse = new ResolveResponse
-        {
-            ResolvedFlags = new[]
-            {
-                new ResolvedFlag
-                {
-                    Flag = "flags/test-flag",
-                    Value = new Dictionary<string, object> { { "value", true } },
-                    Reason = "RESOLVE_REASON_MATCH",
-                    Variant = "test-variant"
-                }
-            }
-        };
-
-        var options = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
-        var json = JsonSerializer.Serialize(resolveResponse, options);
-
-        _mockHandler
-            .Protected()
-            .Setup<Task<HttpResponseMessage>>(
-                "SendAsync",
-                ItExpr.IsAny<HttpRequestMessage>(),
-                ItExpr.IsAny<CancellationToken>())
-            .Callback<HttpRequestMessage, CancellationToken>((req, ct) =>
-            {
-                capturedTelemetryHeader = req.Headers.TryGetValues("X-CONFIDENCE-TELEMETRY", out var values)
-                    ? values.FirstOrDefault()
-                    : null;
-            })
-            .ReturnsAsync(() =>
-            {
-                var resp = new HttpResponseMessage(HttpStatusCode.OK);
-                resp.Content = new StringContent(json, Encoding.UTF8, "application/json");
-                return resp;
-            });
-
-        // Act: First call
+        await _client.EvaluateBooleanFlagAsync("test-flag", false);
+        await _client.ResolveFlagAsync("test-flag", false);
         await _client.EvaluateBooleanFlagAsync("test-flag", false);
 
-        // Assert: No telemetry header on first call
-        Assert.Null(capturedTelemetryHeader);
+        Assert.Equal(3, captured.Count);
+        Assert.All(captured, r => Assert.False(r.Headers.Contains("X-CONFIDENCE-TELEMETRY")));
     }
 
     [Fact]
-    public async Task EventTracking_DoesNotIncludeTelemetryHeader()
+    public async Task Dispose_UploadsTelemetryFromAllResolvePaths()
     {
-        // Arrange: Generate some telemetry data first
-        var resolveResponse = new ResolveResponse
-        {
-            ResolvedFlags = new[]
-            {
-                new ResolvedFlag
-                {
-                    Flag = "flags/test-flag",
-                    Value = new Dictionary<string, object> { { "value", true } },
-                    Reason = "RESOLVE_REASON_MATCH",
-                    Variant = "test-variant"
-                }
-            }
-        };
+        var captured = new List<HttpRequestMessage>();
+        var bodies = new List<string>();
+        SetupResponses(captured, bodies);
 
-        var options = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
-        var json = JsonSerializer.Serialize(resolveResponse, options);
-        string? capturedTelemetryHeader = "initial";
-        int callCount = 0;
-
-        _mockHandler
-            .Protected()
-            .Setup<Task<HttpResponseMessage>>(
-                "SendAsync",
-                ItExpr.IsAny<HttpRequestMessage>(),
-                ItExpr.IsAny<CancellationToken>())
-            .Callback<HttpRequestMessage, CancellationToken>((req, ct) =>
-            {
-                callCount++;
-                // The second call is the TrackAsync call
-                if (callCount == 2)
-                {
-                    capturedTelemetryHeader = req.Headers.TryGetValues("X-CONFIDENCE-TELEMETRY", out var values)
-                        ? values.FirstOrDefault()
-                        : null;
-                }
-            })
-            .ReturnsAsync(() =>
-            {
-                var resp = new HttpResponseMessage(HttpStatusCode.OK);
-                resp.Content = new StringContent(json, Encoding.UTF8, "application/json");
-                return resp;
-            });
-
-        // Generate telemetry data
         await _client.EvaluateBooleanFlagAsync("test-flag", false);
+        await _client.ResolveFlagAsync("test-flag", false);
+        _client.Dispose();
 
-        // Track event should NOT include telemetry header
-        await _client.TrackAsync("test-event", new Dictionary<string, object> { { "key", "value" } });
-
-        // Assert: event tracking does not have telemetry header
-        Assert.Null(capturedTelemetryHeader);
+        var uploads = bodies.Where((_, i) => captured[i].RequestUri!.AbsolutePath == "/v1/telemetry:upload").ToList();
+        var upload = Assert.Single(uploads);
+        using var doc = JsonDocument.Parse(upload);
+        Assert.Equal(_options.ClientSecret, doc.RootElement.GetProperty("clientSecret").GetString());
+        var monitoring = doc.RootElement.GetProperty("monitoring");
+        Assert.Equal((int)Platform.DotNet, monitoring.GetProperty("platform").GetInt32());
+        var traces = monitoring.GetProperty("libraryTraces")[0].GetProperty("traces").EnumerateArray().ToList();
+        // One latency + one evaluation trace per resolve path
+        Assert.Equal(2, traces.Count(t => t.GetProperty("id").GetInt32() == (int)TraceId.ResolveLatency));
+        Assert.Equal(2, traces.Count(t => t.GetProperty("id").GetInt32() == (int)TraceId.FlagEvaluation));
     }
 
     [Fact]
-    public async Task TelemetryDisabled_NoTelemetryHeaderEver()
+    public async Task TelemetryUploadFailure_IsDroppedWithoutRetry()
     {
-        // Arrange: Create a client with telemetry disabled
-        var disabledOptions = new ConfidenceOptions
+        var captured = new List<HttpRequestMessage>();
+        SetupResponses(captured, new List<string>(), HttpStatusCode.ServiceUnavailable);
+
+        await _client.EvaluateBooleanFlagAsync("test-flag", false);
+        await _client.FlushTelemetryAsync();
+        await _client.FlushTelemetryAsync();
+
+        Assert.Single(captured, r => r.RequestUri!.AbsolutePath == "/v1/telemetry:upload");
+    }
+
+    [Fact]
+    public async Task TelemetryDisabled_NoCollectionAndNoUpload()
+    {
+        var captured = new List<HttpRequestMessage>();
+        SetupResponses(captured, new List<string>());
+        var client = new ConfidenceClient(new ConfidenceOptions
         {
-            ClientSecret = "test-client-secret",
-            ResolveUrl = "https://api.test.com",
-            EventUrl = "https://api.test.com",
+            ClientSecret = _options.ClientSecret,
+            ResolveUrl = _options.ResolveUrl,
+            EventUrl = _options.EventUrl,
             LogLevel = LogLevel.None,
             TelemetryDisabled = true
-        };
+        });
+        InjectHandler(client);
 
-        var mockHandler = new Mock<HttpMessageHandler>();
-        var policy = HttpPolicyExtensions
-            .HandleTransientHttpError()
-            .WaitAndRetryAsync(3, _ => TimeSpan.FromMilliseconds(1));
-
-        var resolveClient = new HttpClient(new PolicyHttpMessageHandler(policy)
-        {
-            InnerHandler = mockHandler.Object
-        })
-        {
-            BaseAddress = new Uri(disabledOptions.ResolveUrl)
-        };
-
-        var trackingClient = new HttpClient(new PolicyHttpMessageHandler(policy)
-        {
-            InnerHandler = mockHandler.Object
-        })
-        {
-            BaseAddress = new Uri(disabledOptions.EventUrl)
-        };
-
-        var client = new ConfidenceClient(disabledOptions);
-
-        var resolveField = typeof(ConfidenceClient).GetField("_resolveClient",
-            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-        var trackingField = typeof(ConfidenceClient).GetField("_trackingClient",
-            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-
-        resolveField?.SetValue(client, resolveClient);
-        trackingField?.SetValue(client, trackingClient);
-
-        string? capturedTelemetryHeader = "initial";
-        int callCount = 0;
-
-        var resolveResponse = new ResolveResponse
-        {
-            ResolvedFlags = new[]
-            {
-                new ResolvedFlag
-                {
-                    Flag = "flags/test-flag",
-                    Value = new Dictionary<string, object> { { "value", true } },
-                    Reason = "RESOLVE_REASON_MATCH",
-                    Variant = "test-variant"
-                }
-            }
-        };
-
-        var options = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
-        var json = JsonSerializer.Serialize(resolveResponse, options);
-
-        mockHandler
-            .Protected()
-            .Setup<Task<HttpResponseMessage>>(
-                "SendAsync",
-                ItExpr.IsAny<HttpRequestMessage>(),
-                ItExpr.IsAny<CancellationToken>())
-            .Callback<HttpRequestMessage, CancellationToken>((req, ct) =>
-            {
-                callCount++;
-                capturedTelemetryHeader = req.Headers.TryGetValues("X-CONFIDENCE-TELEMETRY", out var values)
-                    ? values.FirstOrDefault()
-                    : null;
-            })
-            .ReturnsAsync(() =>
-            {
-                var resp = new HttpResponseMessage(HttpStatusCode.OK);
-                resp.Content = new StringContent(json, Encoding.UTF8, "application/json");
-                return resp;
-            });
-
-        // First call
         await client.EvaluateBooleanFlagAsync("test-flag", false);
-        Assert.Null(capturedTelemetryHeader);
+        client.Dispose();
 
-        // Second call
-        await client.EvaluateBooleanFlagAsync("test-flag", false);
-        Assert.Null(capturedTelemetryHeader);
-
-        // Verify telemetry is null
         Assert.Null(client.Telemetry);
+        Assert.DoesNotContain(captured, r => r.RequestUri!.AbsolutePath == "/v1/telemetry:upload");
     }
-
 }
