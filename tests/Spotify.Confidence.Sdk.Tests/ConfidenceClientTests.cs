@@ -651,6 +651,7 @@ public class ConfidenceClientTests
         await _client.EvaluateBooleanFlagAsync("test-flag", false);
         await _client.ResolveFlagAsync("test-flag", false);
         _client.Dispose();
+        await _client.FinalTelemetryFlush;
 
         var uploads = bodies.Where((_, i) => captured[i].RequestUri!.AbsolutePath == "/v1/telemetry:upload").ToList();
         var upload = Assert.Single(uploads);
@@ -694,6 +695,7 @@ public class ConfidenceClientTests
 
         await client.EvaluateBooleanFlagAsync("test-flag", false);
         client.Dispose();
+        await client.FinalTelemetryFlush;
 
         Assert.Null(client.Telemetry);
         Assert.DoesNotContain(captured, r => r.RequestUri!.AbsolutePath == "/v1/telemetry:upload");

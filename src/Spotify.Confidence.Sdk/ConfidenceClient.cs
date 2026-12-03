@@ -40,6 +40,8 @@ public class ConfidenceClient : IConfidenceClient, IDisposable
 
     internal Telemetry.Telemetry? Telemetry => _telemetry;
 
+    internal Task FinalTelemetryFlush { get; private set; } = Task.CompletedTask;
+
     /// <summary>
     /// Initializes a new instance of the <see cref="ConfidenceClient"/> class.
     /// Creates a new instance of <see cref="ConfidenceClient"/>.
@@ -521,10 +523,11 @@ public class ConfidenceClient : IConfidenceClient, IDisposable
         if (disposing)
         {
             ConfidenceClientLogger.DisposingClient(_logger, null);
-            FlushTelemetryAsync().Wait(_telemetryClient.Timeout);
             _resolveClient.Dispose();
             _trackingClient.Dispose();
-            _telemetryClient.Dispose();
+
+            // Dispose is sync, so the final upload runs in the background and owns the telemetry client.
+            FinalTelemetryFlush = FlushTelemetryAsync().ContinueWith(_ => _telemetryClient.Dispose(), TaskScheduler.Default);
         }
 
         _disposed = true;
