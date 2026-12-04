@@ -12,7 +12,7 @@ namespace Spotify.Confidence.Sdk.Telemetry;
 /// </summary>
 internal sealed class Telemetry
 {
-    internal const int DefaultMaxBufferBytes = 768 * 1024;
+    internal const int DefaultMaxBufferBytes = 256 * 1024;
     private static readonly string SdkVersion = GetSdkVersion();
     private readonly object _lock = new();
     private readonly Platform _platform;
