@@ -10,8 +10,8 @@ public class UnityTelemetryTests
     public void TakeSnapshot_UsesCanonicalJsonValues()
     {
         var telemetry = new UnityOpenFeature.Telemetry.Telemetry(Platform.Unity, "1.2.3");
-        telemetry.TrackEvaluation(EvaluationReason.Error, EvaluationErrorCode.TypeMismatch);
         telemetry.TrackResolveLatency(123, RequestStatus.Success);
+        telemetry.TrackEvaluation(EvaluationReason.Error, EvaluationErrorCode.TypeMismatch);
 
         var snapshot = telemetry.TakeSnapshot();
 
@@ -51,33 +51,38 @@ public class UnityTelemetryTests
     }
 
     [Fact]
-    public void TakeSnapshot_CapsCombinedTraceCount()
+    public void Track_InvokesOnFullBeforeTraceThatCrossesByteCap()
     {
-        var telemetry = new UnityOpenFeature.Telemetry.Telemetry(Platform.Unity, "1.2.3");
-        for (int i = 0; i < 75; i++)
-        {
-            telemetry.TrackEvaluation(EvaluationReason.TargetingMatch, EvaluationErrorCode.Unspecified);
-            telemetry.TrackResolveLatency(ulong.MaxValue, RequestStatus.Success);
-        }
+        var probe = new UnityOpenFeature.Telemetry.Telemetry(Platform.Unity, "1.2.3");
+        probe.TrackResolveLatency(10, RequestStatus.Success);
+        var size = System.Text.Encoding.UTF8.GetByteCount(
+            Newtonsoft.Json.JsonConvert.SerializeObject(probe.TakeSnapshot()!.Traces[0]));
 
-        var snapshot = telemetry.TakeSnapshot();
+        UnityOpenFeature.Telemetry.Telemetry telemetry = null!;
+        TelemetrySnapshot? flushed = null;
+        telemetry = new UnityOpenFeature.Telemetry.Telemetry(Platform.Unity, "1.2.3", maxBufferBytes: size * 2);
+        telemetry.OnFull = () => flushed = telemetry.TakeSnapshot();
 
-        Assert.NotNull(snapshot);
-        Assert.Equal(100, snapshot.TraceCount);
+        telemetry.TrackResolveLatency(10, RequestStatus.Success);
+        telemetry.TrackResolveLatency(10, RequestStatus.Success);
+        Assert.Null(flushed);
+
+        telemetry.TrackResolveLatency(10, RequestStatus.Success);
+        Assert.Equal(2, flushed!.TraceCount);
+        Assert.Equal(1, telemetry.TakeSnapshot()!.TraceCount);
     }
 
     [Fact]
-    public void Restore_RequeuesFailedSnapshotWithinLimit()
+    public void Track_WhenOverCapWithoutFlush_DropsOldest()
     {
-        var telemetry = new UnityOpenFeature.Telemetry.Telemetry(Platform.Unity, "1.2.3");
-        telemetry.TrackEvaluation(EvaluationReason.TargetingMatch, EvaluationErrorCode.Unspecified);
-        var failedSnapshot = telemetry.TakeSnapshot();
-        Assert.NotNull(failedSnapshot);
+        var telemetry = new UnityOpenFeature.Telemetry.Telemetry(Platform.Unity, "1.2.3", maxBufferBytes: 1);
+        telemetry.TrackResolveLatency(10, RequestStatus.Success);
+        telemetry.TrackResolveLatency(10, RequestStatus.Error);
 
-        telemetry.Restore(failedSnapshot);
-        var retriedSnapshot = telemetry.TakeSnapshot();
+        var snapshot = telemetry.TakeSnapshot();
 
-        Assert.NotNull(retriedSnapshot);
-        Assert.Equal(1, retriedSnapshot.TraceCount);
+        var trace = Assert.Single(snapshot!.Traces);
+        var request = Assert.IsType<Dictionary<string, object>>(trace["requestTrace"]);
+        Assert.Equal("STATUS_ERROR", request["status"]);
     }
 }

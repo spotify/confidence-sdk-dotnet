@@ -1,23 +1,24 @@
-using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
+using System.Text;
+using System.Text.Json;
 
 namespace Spotify.Confidence.Sdk.Telemetry;
 
-[SuppressMessage("StyleCop.CSharp.NamingRules", "SA1313:ParameterNamesMustBeginWithLowerCaseLetter", Justification = "Record positional parameters are PascalCase by convention")]
-internal record EvaluationTraceData(EvaluationReason Reason, EvaluationErrorCode ErrorCode);
-
-[SuppressMessage("StyleCop.CSharp.NamingRules", "SA1313:ParameterNamesMustBeginWithLowerCaseLetter", Justification = "Record positional parameters are PascalCase by convention")]
-internal record ResolveLatencyTraceData(ulong MillisecondDuration, RequestStatus Status);
-
+/// <summary>
+/// Buffers telemetry traces in the confidence.telemetry.v1 Monitoring JSON shape.
+/// The buffer is capped by the JSON byte size of the traces: when adding a trace would
+/// cross the cap, <see cref="OnFull"/> is invoked first so the buffer can be flushed,
+/// and if that does not free room the oldest traces are dropped.
+/// </summary>
 internal sealed class Telemetry
 {
-    private const int MaxTraces = 100;
+    internal const int DefaultMaxBufferBytes = 256 * 1024;
     private static readonly string SdkVersion = GetSdkVersion();
-
     private readonly object _lock = new();
     private readonly Platform _platform;
-    private List<EvaluationTraceData> _evalTraces = new();
-    private List<ResolveLatencyTraceData> _resolveTraces = new();
+    private readonly int _maxBufferBytes;
+    private readonly LinkedList<(Dictionary<string, object> Trace, int Size)> _traces = new();
+    private int _bufferBytes;
     private volatile Library _currentLibrary = Library.Confidence;
 
     internal Library CurrentLibrary
@@ -26,59 +27,83 @@ internal sealed class Telemetry
         set => _currentLibrary = value;
     }
 
-    internal Telemetry(Platform platform)
+    /// <summary>Invoked (outside the lock) before a trace that would cross the byte cap is added.</summary>
+    internal Action? OnFull { get; set; }
+
+    internal Telemetry(Platform platform, int maxBufferBytes = DefaultMaxBufferBytes)
     {
         _platform = platform;
+        _maxBufferBytes = maxBufferBytes;
     }
 
-    internal void TrackEvaluation(EvaluationReason reason, EvaluationErrorCode errorCode)
+    // Enums are sent as their proto numbers, which proto3 JSON accepts.
+    internal void TrackEvaluation(EvaluationReason reason, EvaluationErrorCode errorCode) =>
+        Add(new Dictionary<string, object>
+        {
+            ["id"] = (int)TraceId.FlagEvaluation,
+            ["evaluationTrace"] = new Dictionary<string, object> { ["reason"] = (int)reason, ["errorCode"] = (int)errorCode },
+        });
+
+    internal void TrackResolveLatency(ulong durationMs, RequestStatus status) =>
+        Add(new Dictionary<string, object>
+        {
+            ["id"] = (int)TraceId.ResolveLatency,
+            ["requestTrace"] = new Dictionary<string, object> { ["millisecondDuration"] = durationMs, ["status"] = (int)status },
+        });
+
+    /// <summary>Drains the buffer into a Monitoring JSON object, or null when empty.</summary>
+    internal Dictionary<string, object>? TakeSnapshot()
     {
+        List<Dictionary<string, object>> traces;
         lock (_lock)
         {
-            if (_evalTraces.Count < MaxTraces)
-            {
-                _evalTraces.Add(new EvaluationTraceData(reason, errorCode));
-            }
-        }
-    }
-
-    internal void TrackResolveLatency(ulong durationMs, RequestStatus status)
-    {
-        lock (_lock)
-        {
-            if (_resolveTraces.Count < MaxTraces)
-            {
-                _resolveTraces.Add(new ResolveLatencyTraceData(durationMs, status));
-            }
-        }
-    }
-
-    internal string? EncodedHeaderValue()
-    {
-        List<EvaluationTraceData> evalSnapshot;
-        List<ResolveLatencyTraceData> resolveSnapshot;
-
-        lock (_lock)
-        {
-            if (_evalTraces.Count == 0 && _resolveTraces.Count == 0)
+            if (_traces.Count == 0)
             {
                 return null;
             }
-
-            evalSnapshot = _evalTraces;
-            resolveSnapshot = _resolveTraces;
-            _evalTraces = new List<EvaluationTraceData>();
-            _resolveTraces = new List<ResolveLatencyTraceData>();
+            traces = _traces.Select(t => t.Trace).ToList();
+            _traces.Clear();
+            _bufferBytes = 0;
         }
 
-        var bytes = ProtobufEncoder.EncodeMonitoring(
-            _currentLibrary,
-            SdkVersion,
-            _platform,
-            resolveSnapshot,
-            evalSnapshot);
+        return new Dictionary<string, object>
+        {
+            ["libraryTraces"] = new List<Dictionary<string, object>>
+            {
+                new()
+                {
+                    ["library"] = (int)_currentLibrary,
+                    ["libraryVersion"] = SdkVersion,
+                    ["traces"] = traces,
+                },
+            },
+            ["platform"] = (int)_platform,
+        };
+    }
 
-        return Convert.ToBase64String(bytes);
+    private void Add(Dictionary<string, object> trace)
+    {
+        var size = Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(trace));
+        bool full;
+        lock (_lock)
+        {
+            full = _traces.Count > 0 && _bufferBytes + size > _maxBufferBytes;
+        }
+        if (full)
+        {
+            OnFull?.Invoke();
+        }
+
+        lock (_lock)
+        {
+            while (_traces.Count > 0 && _bufferBytes + size > _maxBufferBytes)
+            {
+                _bufferBytes -= _traces.First!.Value.Size;
+                _traces.RemoveFirst();
+            }
+            _traces.AddLast((trace, size));
+            _bufferBytes += size;
+        }
     }
 
     internal static (EvaluationReason Reason, EvaluationErrorCode ErrorCode) MapEvaluationReason(

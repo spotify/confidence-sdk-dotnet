@@ -1,3 +1,5 @@
+using System.Text;
+using System.Text.Json;
 using Spotify.Confidence.Sdk.Telemetry;
 using Xunit;
 
@@ -5,93 +7,93 @@ namespace Spotify.Confidence.Sdk.Tests.Telemetry;
 
 public class TelemetryTests
 {
-    [Fact]
-    public void EncodedHeaderValue_WhenNoTraces_ReturnsNull()
+    private static int TraceBytes()
     {
-        var telemetry = new Sdk.Telemetry.Telemetry(Platform.DotNet);
-        Assert.Null(telemetry.EncodedHeaderValue());
+        var probe = new Sdk.Telemetry.Telemetry(Platform.DotNet);
+        probe.TrackResolveLatency(10, RequestStatus.Success);
+        var trace = ((List<Dictionary<string, object>>)probe.TakeSnapshot()!["libraryTraces"])[0]["traces"];
+        return Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(((List<Dictionary<string, object>>)trace)[0]));
     }
 
+    private static List<Dictionary<string, object>> Traces(Dictionary<string, object> snapshot) =>
+        (List<Dictionary<string, object>>)((List<Dictionary<string, object>>)snapshot["libraryTraces"])[0]["traces"];
+
     [Fact]
-    public void EncodedHeaderValue_SnapshotAndClear_SecondCallReturnsNull()
+    public void TakeSnapshot_WhenEmpty_ReturnsNullAndDrains()
     {
         var telemetry = new Sdk.Telemetry.Telemetry(Platform.DotNet);
+        Assert.Null(telemetry.TakeSnapshot());
+
         telemetry.TrackEvaluation(EvaluationReason.TargetingMatch, EvaluationErrorCode.Unspecified);
-
-        var first = telemetry.EncodedHeaderValue();
-        Assert.NotNull(first);
-
-        var second = telemetry.EncodedHeaderValue();
-        Assert.Null(second);
+        Assert.NotNull(telemetry.TakeSnapshot());
+        Assert.Null(telemetry.TakeSnapshot());
     }
 
     [Fact]
-    public void TrackEvaluation_CapsAt100()
+    public void TakeSnapshot_UsesMonitoringJsonShape()
+    {
+        var telemetry = new Sdk.Telemetry.Telemetry(Platform.DotNet) { CurrentLibrary = Library.OpenFeature };
+        telemetry.TrackResolveLatency(42, RequestStatus.Timeout);
+        telemetry.TrackEvaluation(EvaluationReason.Error, EvaluationErrorCode.FlagNotFound);
+
+        var json = JsonSerializer.Serialize(telemetry.TakeSnapshot());
+
+        Assert.Equal(
+            "{\"libraryTraces\":[{\"library\":2,\"libraryVersion\":\"" + typeof(ConfidenceClient).Assembly.GetName().Version +
+            "\",\"traces\":[{\"id\":1,\"requestTrace\":{\"millisecondDuration\":42,\"status\":3}}," +
+            "{\"id\":3,\"evaluationTrace\":{\"reason\":8,\"errorCode\":2}}]}],\"platform\":12}",
+            json);
+    }
+
+    [Fact]
+    public void Track_InvokesOnFullBeforeTraceThatCrossesCap()
+    {
+        var size = TraceBytes();
+        Sdk.Telemetry.Telemetry telemetry = null!;
+        Dictionary<string, object>? flushed = null;
+        telemetry = new Sdk.Telemetry.Telemetry(Platform.DotNet, maxBufferBytes: size * 3)
+        {
+            OnFull = () => flushed = telemetry.TakeSnapshot()
+        };
+
+        for (int i = 0; i < 3; i++)
+        {
+            telemetry.TrackResolveLatency(10, RequestStatus.Success);
+        }
+        Assert.Null(flushed);
+
+        telemetry.TrackResolveLatency(10, RequestStatus.Success);
+        Assert.Equal(3, Traces(flushed!).Count);
+        Assert.Single(Traces(telemetry.TakeSnapshot()!));
+    }
+
+    [Fact]
+    public void Track_WhenFlushDoesNotDrain_DropsOldest()
+    {
+        var size = TraceBytes();
+        var telemetry = new Sdk.Telemetry.Telemetry(Platform.DotNet, maxBufferBytes: size * 2);
+
+        telemetry.TrackResolveLatency(10, RequestStatus.Success);
+        telemetry.TrackResolveLatency(10, RequestStatus.Error);
+        telemetry.TrackResolveLatency(10, RequestStatus.Timeout);
+
+        var statuses = Traces(telemetry.TakeSnapshot()!)
+            .Select(t => ((Dictionary<string, object>)t["requestTrace"])["status"])
+            .ToList();
+        Assert.Equal(new object[] { (int)RequestStatus.Error, (int)RequestStatus.Timeout }, statuses);
+    }
+
+    [Fact]
+    public void ThreadSafety_ConcurrentWrites_KeepAllTracesUnderCap()
     {
         var telemetry = new Sdk.Telemetry.Telemetry(Platform.DotNet);
-        for (int i = 0; i < 150; i++)
+        Parallel.For(0, 200, _ =>
         {
             telemetry.TrackEvaluation(EvaluationReason.TargetingMatch, EvaluationErrorCode.Unspecified);
-        }
+            telemetry.TrackResolveLatency(10, RequestStatus.Success);
+        });
 
-        // Should produce a non-null value but with only 100 traces
-        var headerValue = telemetry.EncodedHeaderValue();
-        Assert.NotNull(headerValue);
-
-        // Verify internal state is cleared
-        Assert.Null(telemetry.EncodedHeaderValue());
-    }
-
-    [Fact]
-    public void TrackResolveLatency_CapsAt100()
-    {
-        var telemetry = new Sdk.Telemetry.Telemetry(Platform.DotNet);
-        for (int i = 0; i < 150; i++)
-        {
-            telemetry.TrackResolveLatency(50, RequestStatus.Success);
-        }
-
-        var headerValue = telemetry.EncodedHeaderValue();
-        Assert.NotNull(headerValue);
-        Assert.Null(telemetry.EncodedHeaderValue());
-    }
-
-    [Fact]
-    public void ThreadSafety_ConcurrentWrites_DoNotCorruptState()
-    {
-        var telemetry = new Sdk.Telemetry.Telemetry(Platform.DotNet);
-        var threads = new List<Thread>();
-
-        for (int i = 0; i < 10; i++)
-        {
-            var thread = new Thread(() =>
-            {
-                for (int j = 0; j < 20; j++)
-                {
-                    telemetry.TrackEvaluation(EvaluationReason.TargetingMatch, EvaluationErrorCode.Unspecified);
-                    telemetry.TrackResolveLatency(10, RequestStatus.Success);
-                }
-            });
-            threads.Add(thread);
-        }
-
-        foreach (var thread in threads)
-        {
-            thread.Start();
-        }
-
-        foreach (var thread in threads)
-        {
-            thread.Join();
-        }
-
-        // Should not throw and should produce a valid base64 string
-        var headerValue = telemetry.EncodedHeaderValue();
-        Assert.NotNull(headerValue);
-
-        // Verify it's valid base64
-        var bytes = Convert.FromBase64String(headerValue);
-        Assert.NotEmpty(bytes);
+        Assert.Equal(400, Traces(telemetry.TakeSnapshot()!).Count);
     }
 
     [Fact]
@@ -99,28 +101,5 @@ public class TelemetryTests
     {
         var telemetry = new Sdk.Telemetry.Telemetry(Platform.DotNet);
         Assert.Equal(Library.Confidence, telemetry.CurrentLibrary);
-    }
-
-    [Fact]
-    public void CurrentLibrary_CanBeSetToOpenFeature()
-    {
-        var telemetry = new Sdk.Telemetry.Telemetry(Platform.DotNet);
-        telemetry.CurrentLibrary = Library.OpenFeature;
-        Assert.Equal(Library.OpenFeature, telemetry.CurrentLibrary);
-    }
-
-    [Fact]
-    public void EncodedHeaderValue_IncludesCorrectLibrary()
-    {
-        var telemetry = new Sdk.Telemetry.Telemetry(Platform.DotNet);
-        telemetry.CurrentLibrary = Library.OpenFeature;
-        telemetry.TrackEvaluation(EvaluationReason.TargetingMatch, EvaluationErrorCode.Unspecified);
-
-        var headerValue = telemetry.EncodedHeaderValue();
-        Assert.NotNull(headerValue);
-
-        // Decode and verify it's valid protobuf (basic check)
-        var bytes = Convert.FromBase64String(headerValue);
-        Assert.NotEmpty(bytes);
     }
 }

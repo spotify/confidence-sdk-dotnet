@@ -1,136 +1,120 @@
 #nullable enable
 
+using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+using Newtonsoft.Json;
 using UnityOpenFeature.Core;
 
 namespace UnityOpenFeature.Telemetry
 {
-    internal class EvaluationTraceData
-    {
-        public EvaluationReason Reason { get; }
-        public EvaluationErrorCode ErrorCode { get; }
-
-        public EvaluationTraceData(EvaluationReason reason, EvaluationErrorCode errorCode)
-        {
-            Reason = reason;
-            ErrorCode = errorCode;
-        }
-    }
-
-    internal class ResolveLatencyTraceData
-    {
-        public ulong MillisecondDuration { get; }
-        public RequestStatus Status { get; }
-
-        public ResolveLatencyTraceData(ulong millisecondDuration, RequestStatus status)
-        {
-            MillisecondDuration = millisecondDuration;
-            Status = status;
-        }
-    }
-
+    /// <summary>
+    /// Buffers telemetry traces in the confidence.telemetry.v1 Monitoring JSON shape.
+    /// The buffer is capped by the JSON byte size of the traces: when adding a trace would
+    /// cross the cap, OnFull is invoked first so the buffer can be flushed, and if that
+    /// does not free room the oldest traces are dropped.
+    /// </summary>
     internal sealed class Telemetry
     {
-        private const int MaxBufferedTraces = 100;
+        internal const int DefaultMaxBufferBytes = 256 * 1024;
 
         private readonly object _lock = new object();
         private readonly Library _library;
         private readonly Platform _platform;
         private readonly string _sdkVersion;
-        private List<EvaluationTraceData> _evalTraces = new List<EvaluationTraceData>();
-        private List<ResolveLatencyTraceData> _resolveTraces = new List<ResolveLatencyTraceData>();
-        private int _traceCount;
+        private readonly int _maxBufferBytes;
+        private readonly LinkedList<KeyValuePair<Dictionary<string, object>, int>> _traces =
+            new LinkedList<KeyValuePair<Dictionary<string, object>, int>>();
+        private int _bufferBytes;
 
-        internal Telemetry(Platform platform, string sdkVersion, Library library = Library.OpenFeature)
+        /// <summary>Invoked (outside the lock) before a trace that would cross the byte cap is added.</summary>
+        internal Action? OnFull { get; set; }
+
+        internal Telemetry(
+            Platform platform,
+            string sdkVersion,
+            Library library = Library.OpenFeature,
+            int maxBufferBytes = DefaultMaxBufferBytes)
         {
             _library = library;
             _platform = platform;
             _sdkVersion = sdkVersion;
+            _maxBufferBytes = maxBufferBytes;
         }
 
         internal void TrackEvaluation(EvaluationReason reason, EvaluationErrorCode errorCode)
         {
-            lock (_lock)
+            Add(new Dictionary<string, object>
             {
-                if (_traceCount < MaxBufferedTraces)
+                { "id", "TRACE_ID_FLAG_EVALUATION" },
                 {
-                    _evalTraces.Add(new EvaluationTraceData(reason, errorCode));
-                    _traceCount++;
-                }
-            }
+                    "evaluationTrace",
+                    new Dictionary<string, object>
+                    {
+                        { "reason", TelemetrySnapshot.EvaluationReasonName(reason) },
+                        { "errorCode", TelemetrySnapshot.EvaluationErrorCodeName(errorCode) },
+                    }
+                },
+            });
         }
 
         internal void TrackResolveLatency(ulong durationMs, RequestStatus status)
         {
-            lock (_lock)
+            Add(new Dictionary<string, object>
             {
-                if (_traceCount < MaxBufferedTraces)
+                { "id", "TRACE_ID_RESOLVE_LATENCY" },
                 {
-                    _resolveTraces.Add(new ResolveLatencyTraceData(durationMs, status));
-                    _traceCount++;
-                }
-            }
-        }
-
-        internal bool IsFull
-        {
-            get
-            {
-                lock (_lock)
-                {
-                    return _traceCount >= MaxBufferedTraces;
-                }
-            }
+                    "requestTrace",
+                    new Dictionary<string, object>
+                    {
+                        { "millisecondDuration", durationMs },
+                        { "status", TelemetrySnapshot.RequestStatusName(status) },
+                    }
+                },
+            });
         }
 
         internal TelemetrySnapshot? TakeSnapshot()
         {
             lock (_lock)
             {
-                if (_traceCount == 0)
+                if (_traces.Count == 0)
                 {
                     return null;
                 }
 
-                var snapshot = new TelemetrySnapshot(
-                    _library,
-                    _sdkVersion,
-                    _platform,
-                    _resolveTraces,
-                    _evalTraces);
-                _evalTraces = new List<EvaluationTraceData>();
-                _resolveTraces = new List<ResolveLatencyTraceData>();
-                _traceCount = 0;
-
-                return snapshot;
+                var traces = _traces.Select(t => t.Key).ToList();
+                _traces.Clear();
+                _bufferBytes = 0;
+                return new TelemetrySnapshot(_library, _sdkVersion, _platform, traces);
             }
         }
 
-        internal void Restore(TelemetrySnapshot snapshot)
+        private void Add(Dictionary<string, object> trace)
         {
+            int size = Encoding.UTF8.GetByteCount(JsonConvert.SerializeObject(trace));
+            bool full;
             lock (_lock)
             {
-                foreach (var trace in snapshot.ResolveTraces)
-                {
-                    if (_traceCount >= MaxBufferedTraces)
-                    {
-                        return;
-                    }
+                full = _traces.Count > 0 && _bufferBytes + size > _maxBufferBytes;
+            }
 
-                    _resolveTraces.Add(trace);
-                    _traceCount++;
+            if (full)
+            {
+                OnFull?.Invoke();
+            }
+
+            lock (_lock)
+            {
+                while (_traces.Count > 0 && _bufferBytes + size > _maxBufferBytes)
+                {
+                    _bufferBytes -= _traces.First!.Value.Value;
+                    _traces.RemoveFirst();
                 }
 
-                foreach (var trace in snapshot.EvaluationTraces)
-                {
-                    if (_traceCount >= MaxBufferedTraces)
-                    {
-                        return;
-                    }
-
-                    _evalTraces.Add(trace);
-                    _traceCount++;
-                }
+                _traces.AddLast(new KeyValuePair<Dictionary<string, object>, int>(trace, size));
+                _bufferBytes += size;
             }
         }
 
@@ -191,64 +175,28 @@ namespace UnityOpenFeature.Telemetry
         internal Library Library { get; }
         internal string SdkVersion { get; }
         internal Platform Platform { get; }
-        internal IReadOnlyList<ResolveLatencyTraceData> ResolveTraces { get; }
-        internal IReadOnlyList<EvaluationTraceData> EvaluationTraces { get; }
-        internal int TraceCount => ResolveTraces.Count + EvaluationTraces.Count;
+        internal IReadOnlyList<Dictionary<string, object>> Traces { get; }
+        internal int TraceCount => Traces.Count;
 
         internal TelemetrySnapshot(
             Library library,
             string sdkVersion,
             Platform platform,
-            IReadOnlyList<ResolveLatencyTraceData> resolveTraces,
-            IReadOnlyList<EvaluationTraceData> evaluationTraces)
+            IReadOnlyList<Dictionary<string, object>> traces)
         {
             Library = library;
             SdkVersion = sdkVersion;
             Platform = platform;
-            ResolveTraces = resolveTraces;
-            EvaluationTraces = evaluationTraces;
+            Traces = traces;
         }
 
         internal Dictionary<string, object> ToMonitoringPayload()
         {
-            var traces = new List<Dictionary<string, object>>(TraceCount);
-            foreach (var trace in ResolveTraces)
-            {
-                traces.Add(new Dictionary<string, object>
-                {
-                    { "id", "TRACE_ID_RESOLVE_LATENCY" },
-                    {
-                        "requestTrace",
-                        new Dictionary<string, object>
-                        {
-                            { "millisecondDuration", trace.MillisecondDuration },
-                            { "status", RequestStatusName(trace.Status) },
-                        }
-                    },
-                });
-            }
-
-            foreach (var trace in EvaluationTraces)
-            {
-                traces.Add(new Dictionary<string, object>
-                {
-                    { "id", "TRACE_ID_FLAG_EVALUATION" },
-                    {
-                        "evaluationTrace",
-                        new Dictionary<string, object>
-                        {
-                            { "reason", EvaluationReasonName(trace.Reason) },
-                            { "errorCode", EvaluationErrorCodeName(trace.ErrorCode) },
-                        }
-                    },
-                });
-            }
-
             var libraryTraces = new Dictionary<string, object>
             {
                 { "library", LibraryName(Library) },
                 { "libraryVersion", SdkVersion },
-                { "traces", traces },
+                { "traces", Traces },
             };
 
             return new Dictionary<string, object>
@@ -276,7 +224,7 @@ namespace UnityOpenFeature.Telemetry
             }
         }
 
-        private static string RequestStatusName(RequestStatus status)
+        internal static string RequestStatusName(RequestStatus status)
         {
             switch (status)
             {
@@ -293,7 +241,7 @@ namespace UnityOpenFeature.Telemetry
             }
         }
 
-        private static string EvaluationReasonName(EvaluationReason reason)
+        internal static string EvaluationReasonName(EvaluationReason reason)
         {
             switch (reason)
             {
@@ -318,7 +266,7 @@ namespace UnityOpenFeature.Telemetry
             }
         }
 
-        private static string EvaluationErrorCodeName(EvaluationErrorCode errorCode)
+        internal static string EvaluationErrorCodeName(EvaluationErrorCode errorCode)
         {
             switch (errorCode)
             {

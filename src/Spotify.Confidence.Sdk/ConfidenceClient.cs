@@ -29,15 +29,18 @@ public class ConfidenceClient : IConfidenceClient, IDisposable
     private readonly string _clientSecret;
     private readonly JsonSerializerOptions _jsonOptions;
     private readonly ILogger<ConfidenceClient> _logger;
+    private readonly HttpClient _telemetryClient;
     private readonly Telemetry.Telemetry? _telemetry;
     private bool _disposed;
     private const string RESOLVE_FLAGS_ENDPOINT = "v1/flags:resolve";
     private const string TRACK_EVENTS_ENDPOINT = "v1/events:publish";
     private const string SDK_ID = "SDK_ID_DOTNET_CONFIDENCE";
-    private const string TelemetryHeaderName = "X-CONFIDENCE-TELEMETRY";
+    private const string TELEMETRY_UPLOAD_ENDPOINT = "v1/telemetry:upload";
     internal static readonly string SDK_VERSION = GetSdkVersion();
 
     internal Telemetry.Telemetry? Telemetry => _telemetry;
+
+    internal Task FinalTelemetryFlush { get; private set; } = Task.CompletedTask;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ConfidenceClient"/> class.
@@ -80,12 +83,22 @@ public class ConfidenceClient : IConfidenceClient, IDisposable
             Timeout = TimeSpan.FromSeconds(options.TimeoutSeconds)
         };
 
+        // No retry policy: telemetry is fire-and-forget, at most once.
+        _telemetryClient = new HttpClient
+        {
+            BaseAddress = _resolveClient.BaseAddress,
+            Timeout = TimeSpan.FromSeconds(options.TimeoutSeconds)
+        };
+
         ConfigureHttpClient(_resolveClient);
         ConfigureHttpClient(_trackingClient);
 
         if (!options.TelemetryDisabled)
         {
-            _telemetry = new Telemetry.Telemetry(Platform.DotNet);
+            _telemetry = new Telemetry.Telemetry(Platform.DotNet)
+            {
+                OnFull = () => _ = FlushTelemetryAsync()
+            };
         }
 
         ConfidenceClientLogger.ClientInitialized(_logger, options.ResolveUrl, options.EventUrl, options.TimeoutSeconds, options.MaxRetries, null);
@@ -208,7 +221,7 @@ public class ConfidenceClient : IConfidenceClient, IDisposable
             var (baseFlagName, _) = DotNotationHelper.ParseDotNotation(flagKey);
 
             var request = new EvaluationRequest(baseFlagName, context, _clientSecret);
-            var response = await SendRequestAsync<ResolveResponse>(_resolveClient, RESOLVE_FLAGS_ENDPOINT, request, cancellationToken).ConfigureAwait(false);
+            var response = await ResolveAsync(request, cancellationToken).ConfigureAwait(false);
 
             var flag = GetResolvedFlagOrDefault(response, baseFlagName);
             if (flag == null)
@@ -303,7 +316,7 @@ public class ConfidenceClient : IConfidenceClient, IDisposable
         return flag;
     }
 
-    private async Task<T> SendRequestAsync<T>(HttpClient client, string path, object request, CancellationToken cancellationToken, bool attachTelemetry = false)
+    private async Task<T> SendRequestAsync<T>(HttpClient client, string path, object request, CancellationToken cancellationToken)
     {
         var baseUrl = client.BaseAddress?.ToString() ?? "unknown";
         ConfidenceClientLogger.SendingRequest(_logger, typeof(T).Name, baseUrl, path, null);
@@ -315,25 +328,6 @@ public class ConfidenceClient : IConfidenceClient, IDisposable
             {
                 Content = jsonContent,
             };
-
-            if (attachTelemetry)
-            {
-                try
-                {
-                    if (_telemetry != null)
-                    {
-                        var headerValue = _telemetry.EncodedHeaderValue();
-                        if (headerValue != null)
-                        {
-                            httpRequest.Headers.TryAddWithoutValidation(TelemetryHeaderName, headerValue);
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    ConfidenceClientLogger.TelemetryError(_logger, ex);
-                }
-            }
 
             var response = await client.SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
 
@@ -372,6 +366,62 @@ public class ConfidenceClient : IConfidenceClient, IDisposable
         {
             ConfidenceClientLogger.RequestFailedUnexpected(_logger, typeof(T).Name, baseUrl, path, ex);
             throw new ConfidenceException("An unexpected error occurred", ex);
+        }
+    }
+
+    private async Task<ResolveResponse> ResolveAsync(EvaluationRequest request, CancellationToken cancellationToken)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        RequestStatus resolveStatus = RequestStatus.Success;
+        try
+        {
+            return await SendRequestAsync<ResolveResponse>(_resolveClient, RESOLVE_FLAGS_ENDPOINT, request, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            resolveStatus = RequestStatus.Timeout;
+            throw;
+        }
+        catch (Exception)
+        {
+            resolveStatus = RequestStatus.Error;
+            throw;
+        }
+        finally
+        {
+            stopwatch.Stop();
+            try
+            {
+                _telemetry?.TrackResolveLatency((ulong)stopwatch.ElapsedMilliseconds, resolveStatus);
+            }
+            catch (Exception ex)
+            {
+                ConfidenceClientLogger.TelemetryError(_logger, ex);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Uploads buffered telemetry once. Failures are logged and dropped; never throws.
+    /// </summary>
+    internal async Task FlushTelemetryAsync()
+    {
+        try
+        {
+            var monitoring = _telemetry?.TakeSnapshot();
+            if (monitoring == null)
+            {
+                return;
+            }
+
+            var body = new Dictionary<string, object> { ["clientSecret"] = _clientSecret, ["monitoring"] = monitoring };
+            using var content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+            using var response = await _telemetryClient.PostAsync(TELEMETRY_UPLOAD_ENDPOINT, content).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+        }
+        catch (Exception ex)
+        {
+            ConfidenceClientLogger.TelemetryError(_logger, ex);
         }
     }
 
@@ -475,6 +525,9 @@ public class ConfidenceClient : IConfidenceClient, IDisposable
             ConfidenceClientLogger.DisposingClient(_logger, null);
             _resolveClient.Dispose();
             _trackingClient.Dispose();
+
+            // Dispose is sync, so the final upload runs in the background and owns the telemetry client.
+            FinalTelemetryFlush = FlushTelemetryAsync().ContinueWith(_ => _telemetryClient.Dispose(), TaskScheduler.Default);
         }
 
         _disposed = true;
@@ -492,39 +545,8 @@ public class ConfidenceClient : IConfidenceClient, IDisposable
         var (baseFlagName, _) = DotNotationHelper.ParseDotNotation(flagKey);
 
         var request = new EvaluationRequest(baseFlagName, context, _clientSecret);
-
-        var stopwatch = Stopwatch.StartNew();
-        RequestStatus resolveStatus = RequestStatus.Success;
-        try
-        {
-            var response = await SendRequestAsync<ResolveResponse>(_resolveClient, RESOLVE_FLAGS_ENDPOINT, request, cancellationToken, attachTelemetry: true).ConfigureAwait(false);
-            stopwatch.Stop();
-
-            var flag = GetResolvedFlagOrDefault(response, baseFlagName);
-            return flag;
-        }
-        catch (OperationCanceledException)
-        {
-            resolveStatus = RequestStatus.Timeout;
-            throw;
-        }
-        catch (Exception)
-        {
-            resolveStatus = RequestStatus.Error;
-            throw;
-        }
-        finally
-        {
-            stopwatch.Stop();
-            try
-            {
-                _telemetry?.TrackResolveLatency((ulong)stopwatch.ElapsedMilliseconds, resolveStatus);
-            }
-            catch (Exception ex)
-            {
-                ConfidenceClientLogger.TelemetryError(_logger, ex);
-            }
-        }
+        var response = await ResolveAsync(request, cancellationToken).ConfigureAwait(false);
+        return GetResolvedFlagOrDefault(response, baseFlagName);
     }
 
     /// <summary>
