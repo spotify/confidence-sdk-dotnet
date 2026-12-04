@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/spotify/confidence-sdk-dotnet/compare/v0.5.0...v0.5.1) (2026-12-04)
+
+
+### 🐛 Bug Fixes
+
+* run PR title lint on pull_request event ([b56fac8](https://github.com/spotify/confidence-sdk-dotnet/commit/b56fac82116364941e291e8f189ee97a716da50a))
+
 ## [0.5.0](https://github.com/spotify/confidence-sdk-dotnet/compare/v0.4.0...v0.5.0) (2026-10-08)
 
 
